@@ -1,0 +1,4 @@
+data/
+omics_diff.egg-info/
+.DS_Store
+__pycache__/
