@@ -1,4 +1,3 @@
-# omics_diff/app.py
 import dash
 from dash import Dash, dcc, html, Input, Output, State, ALL
 import pandas as pd
@@ -44,15 +43,21 @@ def create_app(preloaded_adatas=None, preloaded_images=None):
             )
         ], style={"width":"40%","marginTop":"10px"}),
         html.Div([
+            html.Button("Clear Selection", id="clear-button", n_clicks=0,
+                       style={"padding":"8px 16px","backgroundColor":"#f44336","color":"white",
+                              "border":"none","borderRadius":"4px","cursor":"pointer","marginRight":"10px"}),
             dcc.Checklist(
-                id="show-hover-box",
-                options=[{"label": "Show hover tooltips", "value": "show"}],
-                value=["show"]  # Default: checked (show tooltips)
+                id="show-plotly-hover",
+                options=[{"label": "Show Plotly hover labels", "value": "show"}],
+                value=[],  # Default: unchecked (hide labels)
+                style={"display":"inline-block"}
             )
         ], style={"width":"40%","marginTop":"10px"}),
         dcc.Store(id="stored-dfs"),
         dcc.Store(id="stored-images"),
         dcc.Store(id="hover-coords"),
+        dcc.Store(id="fixed-coords"),
+        dcc.Interval(id="hover-interval", interval=50, disabled=True),  # Fast update interval
         html.Div(id="plots-container", style={"display":"flex","flexWrap":"wrap","gap":"10px","marginTop":"12px"}),
         html.Div(id="hover-info", style={"marginTop":"12px","fontWeight":"bold"})
     ], style={"padding":"12px"})
@@ -109,17 +114,50 @@ def create_app(preloaded_adatas=None, preloaded_images=None):
         dfs_serial = [d.to_json(orient="records") for d in dfs]
         return dfs_serial, images, file_list_display, obs_options
 
-    # Update hover coordinates store - change to click
+    # Update hover coordinates from hover
     @app.callback(
         Output("hover-coords","data"),
-        Input({"type":"compare-graph","index":ALL},"clickData"),  # Changed from hoverData
+        Input({"type":"compare-graph","index":ALL},"hoverData"),
+        State("fixed-coords","data"),
+        prevent_initial_call=True
     )
-    def update_hover_coords(all_click_data):
+    def update_hover_coords(all_hover_data, fixed_coords):
+        # If there's a fixed position, don't update on hover
+        if fixed_coords:
+            return dash.no_update
+
+        for hd in all_hover_data:
+            if hd and hd.get("points"):
+                point = hd["points"][0]
+                return {"x": point.get("x"), "y": point.get("y")}
+        return dash.no_update  # Changed from None to prevent clearing
+
+    # Fix position on click
+    @app.callback(
+        Output("fixed-coords","data"),
+        Input({"type":"compare-graph","index":ALL},"clickData"),
+        Input("clear-button","n_clicks"),
+        State("fixed-coords","data"),
+        prevent_initial_call=True
+    )
+    def fix_coords(all_click_data, clear_clicks, current_fixed):
+        ctx = dash.callback_context
+        if not ctx.triggered:
+            return None
+
+        trigger_id = ctx.triggered[0]["prop_id"]
+
+        # If clear button was clicked, clear fixed coords
+        if "clear-button" in trigger_id:
+            return None
+
+        # If a point was clicked, fix the coordinates
         for cd in all_click_data:
             if cd and cd.get("points"):
                 point = cd["points"][0]
                 return {"x": point.get("x"), "y": point.get("y")}
-        return None
+
+        return current_fixed
 
     # render plots with crosshairs
     @app.callback(
@@ -129,12 +167,16 @@ def create_app(preloaded_adatas=None, preloaded_images=None):
         Input("obs-prop-dropdown","value"),
         Input("opacity-slider","value"),
         Input("hover-coords","data"),
-        Input("show-hover-box","value")  # Add checkbox input
+        Input("fixed-coords","data"),
+        Input("show-plotly-hover","value")
     )
-    def render_plots(dfs_serial, images, obs_prop, opacity, hover_coords, show_hover_box):
+    def render_plots(dfs_serial, images, obs_prop, opacity, hover_coords, fixed_coords, show_plotly_hover):
         if not dfs_serial:
             return "No data"
         dfs = [pd.read_json(s, orient="records") for s in dfs_serial]
+
+        # Use fixed coords if available, otherwise use hover coords
+        display_coords = fixed_coords if fixed_coords else hover_coords
 
         plots = []
         for i, df in enumerate(dfs):
@@ -143,16 +185,17 @@ def create_app(preloaded_adatas=None, preloaded_images=None):
                 background_image=images[i], opacity=opacity
             )
 
-            # Control hover mode based on checkbox
-            if show_hover_box and "show" in show_hover_box:
+            # Control Plotly hover based on checkbox
+            if show_plotly_hover and "show" in show_plotly_hover:
                 fig.update_layout(hovermode='closest')
             else:
-                fig.update_layout(hovermode=False)  # Disable hover tooltips
+                fig.update_layout(hovermode='closest')
+                fig.update_traces(hovertemplate=None, hoverinfo='none')  # Hide hover template
 
-            # Add crosshair lines if hover coordinates exist
-            if hover_coords and hover_coords.get("x") is not None and hover_coords.get("y") is not None:
-                hover_x = hover_coords["x"]
-                hover_y = hover_coords["y"]
+            # Add crosshair lines if coordinates exist
+            if display_coords and display_coords.get("x") is not None and display_coords.get("y") is not None:
+                hover_x = display_coords["x"]
+                hover_y = display_coords["y"]
 
                 fig.add_shape(
                     type="line",
@@ -173,67 +216,66 @@ def create_app(preloaded_adatas=None, preloaded_images=None):
             plots.append(html.Div(dcc.Graph(
                 id={"type":"compare-graph","index":i},
                 figure=fig,
-                style={"flex":"0 0 420px"}
+                style={"flex":"0 0 420px"},
+                config={'displayModeBar': False}  # Hide mode bar for cleaner look
             )))
         return plots
 
-    # hover info - change to click and persist
+    # Show info based on hover or fixed coords
     @app.callback(
         Output("hover-info","children"),
-        Input({"type":"compare-graph","index":ALL},"clickData"),
+        Input("hover-coords","data"),
+        Input("fixed-coords","data"),
         State("stored-dfs","data"),
         State("obs-prop-dropdown","value"),
-        State("hover-info","children")  # Add current state to preserve it
+        prevent_initial_call=True
     )
-    def show_hover(all_click_data, dfs_serial, obs_prop, current_info):
+    def show_info(hover_coords, fixed_coords, dfs_serial, obs_prop):
         if not dfs_serial:
             return "Upload data to begin."
+
+        # Use fixed coords if available, otherwise use hover coords
+        coords = fixed_coords if fixed_coords else hover_coords
+
+        if not coords or coords.get("x") is None or coords.get("y") is None:
+            return "Hover over or click on a point to compare across datasets."
+
         dfs = [pd.read_json(s, orient="records") for s in dfs_serial]
 
-        clicked_idx, clicked_point = None, None
-        for idx, cd in enumerate(all_click_data):
-            if cd and cd.get("points"):
-                clicked_idx, clicked_point = idx, cd["points"][0]
-                break
-
-        if clicked_point is None:
-            # Return the current info instead of default message to preserve it
-            return current_info if current_info else "Click on a point in any panel to compare across datasets."
-
-        click_x = clicked_point.get("x")
-        click_y = clicked_point.get("y")
-
-        if click_x is None or click_y is None:
-            return current_info if current_info else "Click on a point in any panel to compare across datasets."
+        pos_x = coords["x"]
+        pos_y = coords["y"]
 
         tolerance = 10
         rows = []
+
+        # Show if position is fixed
+        status = " (FIXED - Click 'Clear Selection' to unlock)" if fixed_coords else " (Hovering)"
         rows.append(html.Div(
-            f"Position: ({click_x:.1f}, {click_y:.1f})",
+            f"Position: ({pos_x:.1f}, {pos_y:.1f}){status}",
             style={"fontWeight":"bold", "marginBottom":"8px"})
         )
 
         for i, df in enumerate(dfs):
             nearby = df[
-                ((df["x"] - click_x).abs() < tolerance) &
-                ((df["y"] - click_y).abs() < tolerance)
+                ((df["x"] - pos_x).abs() < tolerance) &
+                ((df["y"] - pos_y).abs() < tolerance)
             ].copy()
 
             if len(nearby) > 0:
-                nearby["distance"] = ((nearby["x"] - click_x)**2 + (nearby["y"] - click_y)**2)**0.5
+                nearby["distance"] = ((nearby["x"] - pos_x)**2 + (nearby["y"] - pos_y)**2)**0.5
                 closest = nearby.loc[nearby["distance"].idxmin()]
                 val = closest.get(obs_prop, "<missing>")
                 cell_id_nearby = closest.get("cell_id", "unknown")
                 dist = closest["distance"]
                 rows.append(html.Div(
                     f"Dataset {i+1}: {val} (cell: {cell_id_nearby}, dist: {dist:.1f})",
-                    style={"backgroundColor": "lightblue" if i == clicked_idx else "white",
+                    style={"backgroundColor": "white",
                            "padding": "4px", "marginBottom": "2px"}
                 ))
             else:
                 rows.append(html.Div(
                     f"Dataset {i+1}: No cell nearby",
-                    style={"backgroundColor": "lightblue" if i == clicked_idx else "white",
+                    style={"backgroundColor": "white",
                            "padding": "4px", "marginBottom": "2px", "fontStyle": "italic"}
                 ))
 

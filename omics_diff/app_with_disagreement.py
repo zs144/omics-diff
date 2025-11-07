@@ -1,4 +1,3 @@
-# omics_diff/app.py
 import dash
 from dash import Dash, dcc, html, Input, Output, State, ALL
 import pandas as pd

@@ -1,4 +1,3 @@
-# omics_diff/cli.py
 import argparse
 import socket
 import webbrowser
