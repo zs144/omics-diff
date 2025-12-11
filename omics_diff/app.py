@@ -88,16 +88,48 @@ def create_app(preloaded_adatas=None, preloaded_images=None):
         for df in dfs:
             obs_candidates.update([c for c in df.columns if c not in ("x","y","cell_id")])
 
+        image_exts = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".svs", ".bmp", ".gif", ".webp")
         if contents_list:
             all_filenames.extend(filenames)
             for contents, fname in zip(contents_list, filenames):
+                lower = (fname or "").lower()
                 try:
-                    adata = parse_h5ad_from_contents(contents, fname)
-                    df = adata_to_point_df(adata, obs_prop="cell_type")
-                    dfs.append(df)
-                    obs_candidates.update([c for c in df.columns if c not in ("x","y","cell_id")])
-                    img = detect_he_image(adata, version="hires")
-                    images.append(img if img is not None else None)
+                    # If the uploaded file is an image, create an image-only dataset
+                    if any(lower.endswith(ext) for ext in image_exts) or (isinstance(contents, str) and contents.startswith("data:image")):
+                        # require at least one existing dataset to copy from
+                        if len(dfs) == 0:
+                            # if no dfs yet, skip image-only creation (adata should be uploaded first)
+                            images.append(None)
+                            continue
+                        # copy the first dataset and append as a new dataset that will show only the image
+                        base_df = dfs[0]
+                        df_copy = base_df.copy()
+                        dfs.append(df_copy)
+
+                        # compute alignment extents from base dataset
+                        x_min, x_max = float(base_df["x"].min()), float(base_df["x"].max())
+                        y_min, y_max = float(base_df["y"].min()), float(base_df["y"].max())
+
+                        # store image metadata as a dict so render_plots can detect image-only panels
+                        img_meta = {
+                            "b64_png": contents,
+                            "x_min": x_min,
+                            "x_max": x_max,
+                            "y_min": y_min,
+                            "y_max": y_max,
+                            "image_only": True
+                        }
+                        images.append(img_meta)
+                        # update obs candidates with same columns as base (no new obs props)
+                        obs_candidates.update([c for c in df_copy.columns if c not in ("x","y","cell_id")])
+                    else:
+                        # treat as AnnData
+                        adata = parse_h5ad_from_contents(contents, fname)
+                        df = adata_to_point_df(adata, obs_prop="cell_type")
+                        dfs.append(df)
+                        obs_candidates.update([c for c in df.columns if c not in ("x","y","cell_id")])
+                        img = detect_he_image(adata, version="hires")
+                        images.append(img if img is not None else None)
                 except Exception as e:
                     tb = traceback.format_exc()
                     print(f"Error processing {fname}:\n{tb}")
@@ -110,6 +142,10 @@ def create_app(preloaded_adatas=None, preloaded_images=None):
         obs_options = [{"label":str(o),"value":str(o)} for o in sorted(obs_candidates)]
         if not obs_options:
             obs_options=[{"label":"cell_type", "value":"cell_type"}]
+
+        # ensure images list aligns with dfs list
+        while len(images) < len(dfs):
+            images.append(None)
 
         dfs_serial = [d.to_json(orient="records") for d in dfs]
         return dfs_serial, images, file_list_display, obs_options
@@ -180,9 +216,21 @@ def create_app(preloaded_adatas=None, preloaded_images=None):
 
         plots = []
         for i, df in enumerate(dfs):
+            # Determine background image and per-panel opacity (image-only panels use opacity=0)
+            bg = None
+            per_opacity = opacity
+            if images and i < len(images):
+                im = images[i]
+                if isinstance(im, dict):
+                    bg = im.get("b64_png")
+                    if im.get("image_only"):
+                        per_opacity = 0
+                else:
+                    bg = im
+
             fig = create_scatter(
                 df, obs_prop=obs_prop, title=f"Dataset {i+1}",
-                background_image=images[i], opacity=opacity
+                background_image=bg, opacity=per_opacity
             )
 
             # Control Plotly hover based on checkbox
